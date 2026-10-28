@@ -14,11 +14,18 @@ fi
 
 # --- CONFIGURATION ---
 REMOTE_HOST="truenas"
-PHOTO_MOUNT="/Volumes/Photos"
 CATALOG_SRC="$HOME/Pictures/Lightroom"
-REMOTE_MAC_DIR="/mnt/storage/photos/mac/"
 REMOTE_CATALOG_DIR="/mnt/storage/photos/catalog/"
-REMOTE_MAC_BACKUP_DIR="/mnt/storage/photos/archive/mac-removed"
+
+# The library is split over two drives (2026-10): "Photos" holds the bulk,
+# "Jobs" only the client work (Auftragsarbeiten). Each drive is its own 1:1
+# mirror on the NAS, with its own --backup-dir under archive/.
+# Format: <name>:<mount point>:<remote mirror dir>:<remote backup dir>.
+# mac/ keeps its pre-split name -- it's the Photos drive's mirror.
+PHOTO_DRIVES=(
+    "Photos:/Volumes/Photos:/mnt/storage/photos/mac/:/mnt/storage/photos/archive/mac-removed"
+    "Jobs:/Volumes/Jobs:/mnt/storage/photos/jobs/:/mnt/storage/photos/archive/jobs-removed"
+)
 EXCLUDE_FILE="$(dirname "$0")/restic-excludes.txt"
 
 RSYNC_BIN="/opt/homebrew/bin/rsync"
@@ -46,8 +53,8 @@ LOG_DIR="$HOME/Library/Logs/rsync-photos"
 mkdir -p "$LOG_DIR"
 TS="$(date +%Y%m%d-%H%M%S)"
 
-# mac/ and catalog/ under /mnt/storage/photos are true 1:1 mirrors of the
-# drive and the Lightroom catalog respectively -- everything else on the NAS
+# mac/, jobs/ and catalog/ under /mnt/storage/photos are true 1:1 mirrors of
+# the Photos drive, the Jobs drive and the Lightroom catalog respectively -- everything else on the NAS
 # (archive/) is curated by hand and this script never touches it.
 #
 # --iconv=utf-8-mac,utf-8: macOS/APFS stores umlaut filenames in NFD; the NAS
@@ -71,8 +78,8 @@ TS="$(date +%Y%m%d-%H%M%S)"
 # multi-TB library -- expected, and only worth paying for when you actually
 # want that guarantee.
 #
-# --delete: safe here specifically because mac/ and catalog/ are true 1:1
-# mirrors (drive/catalog are authoritative). Never add --delete against
+# --delete: safe here specifically because mac/, jobs/ and catalog/ are true
+# 1:1 mirrors (drives/catalog are authoritative). Never add --delete against
 # archive/.
 #
 # -e "ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=3": without this,
@@ -112,9 +119,9 @@ COMMON_OPTS=(-rlt --iconv=utf-8-mac,utf-8 --delete --max-delete=1000
              -e "ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=3"
              --exclude-from="$EXCLUDE_FILE" --progress "${DRY_RUN[@]}" "${CHECKSUM_OPT[@]}")
 
-# mac/ leg only: --backup-dir moves anything the mirror would otherwise
-# remove or overwrite into archive/mac-removed/ instead -- nothing this
-# script touches on the mac/ leg is ever truly deleted (user: "that way i
+# Drive legs only (mac/, jobs/): --backup-dir moves anything the mirror would
+# otherwise remove or overwrite into archive/<mirror>-removed/ instead --
+# nothing this script touches on a drive leg is ever truly deleted (user: "that way i
 # cannot delete something by accident"). Must be an absolute path -- a
 # relative one resolves relative to the destination dir (i.e. inside mac/
 # itself), which is wrong. If the same relative path is displaced again on a
@@ -123,7 +130,10 @@ COMMON_OPTS=(-rlt --iconv=utf-8-mac,utf-8 --delete --max-delete=1000
 # catalog/ leg intentionally does NOT get this: the Lightroom catalog churns
 # constantly with its own temp/preview files, and archiving every internal
 # change would just be noise -- user's call to keep it a strict mirror.
-MAC_OPTS=("${COMMON_OPTS[@]}" --backup --backup-dir="$REMOTE_MAC_BACKUP_DIR")
+# drive_opts <remote backup dir> -- sets DRIVE_OPTS for one drive leg.
+drive_opts() {
+    DRIVE_OPTS=("${COMMON_OPTS[@]}" --backup --backup-dir="$1")
+}
 CATALOG_OPTS=("${COMMON_OPTS[@]}")
 
 # Refuse to run a --delete-enabled push against a source that looks empty or
@@ -142,6 +152,43 @@ warn_iconv_failures() {
     grep "cannot convert filename" "$log" | sed 's/^/!!!   /' >&2
 }
 
+# check_no_cross_drive_moves <mount> <remote dir>
+#
+# A top-level folder moved from one drive to the other (as Auftragsarbeiten
+# was, Photos -> Jobs, in the 2026-10 split) is gone from this drive's source
+# but still sits in this drive's mirror -- --delete would sweep the whole tree
+# into archive/ (--max-delete only stops it after the first 1000 files), and
+# the other drive's leg would then re-upload all of it. Refuse instead, and
+# name the cheap fix: replay the move on the NAS (a rename on the same
+# dataset). Only top-level entries are compared, and only against attached
+# drives. Returns 1 if such a folder exists.
+check_no_cross_drive_moves() {
+    local mount="$1" remote_dir="$2"
+    local name other other_mount other_remote rc=0 remote_list
+    # A mirror that doesn't exist yet (first push of a drive) lists as empty.
+    remote_list="$(ssh "$REMOTE_HOST" "d=$(printf %q "$remote_dir"); [ -d \"\$d\" ] || exit 0; ls -1A \"\$d\"")" || {
+        echo "!!! could not list ${REMOTE_HOST}:${remote_dir} -- refusing to run a --delete push blind." >&2
+        return 1
+    }
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        # APFS lookups are normalization-insensitive, so the NAS's NFC name
+        # finds the drive's NFD one.
+        [ -e "$mount/$name" ] && continue
+        for other in "${PHOTO_DRIVES[@]}"; do
+            IFS=: read -r _ other_mount other_remote _ <<< "$other"
+            [ "$other_mount" = "$mount" ] && continue
+            if [ -e "$other_mount/$name" ]; then
+                echo "!!! '$name' is in ${remote_dir} on the NAS but now lives on $other_mount, not $mount." >&2
+                echo "!!! Move it on the NAS first instead of re-uploading it:" >&2
+                echo "!!!   ssh $REMOTE_HOST 'mkdir -p ${other_remote} && mv -n ${remote_dir}$(printf %q "$name") ${other_remote}'" >&2
+                rc=1
+            fi
+        done
+    done <<< "$remote_list"
+    return "$rc"
+}
+
 check_not_suspiciously_empty() {
     local path="$1" label="$2" min="${3:-$MIN_ENTRIES}"
     local count
@@ -158,30 +205,47 @@ check_not_suspiciously_empty() {
 # --checksum above -- rsync's checksum comparison has no resume mechanism of
 # its own, so this is the escape hatch), possibly several in one go (e.g.
 # `Photos/2024 Photos/2025 Photos/2026`) instead of one invocation per year.
-# It only makes sense for the mac/ leg. The full MIN_ENTRIES threshold is
-# relaxed to just "at least 1 entry" here rather than skipped outright -- a
-# small dated-event folder legitimately might not clear MIN_ENTRIES, but a
-# --delete-enabled push against a truly empty/missing path (typo, partial
-# mount) should still be refused, same as the unscoped legs below. Each
-# subdir is independent: one failing or not being found doesn't stop the
-# rest from being attempted.
+# Each subdir is looked up on every attached drive and pushed to that drive's
+# mirror; a subdir found on both drives (e.g. Watermarks) is ambiguous and
+# refused. It only makes sense for the drive legs. The full MIN_ENTRIES
+# threshold is relaxed to just "at least 1 entry" here rather than skipped
+# outright -- a small dated-event folder legitimately might not clear
+# MIN_ENTRIES, but a --delete-enabled push against a truly empty/missing path
+# (typo, partial mount) should still be refused, same as the unscoped legs
+# below. Each subdir is independent: one failing or not being found doesn't
+# stop the rest from being attempted.
 if [ ${#SUBDIRS[@]} -gt 0 ]; then
     FAILED=()
     for SUBDIR in "${SUBDIRS[@]}"; do
         SAFE_NAME="${SUBDIR//\//_}"
-        echo "--- Scoped push: external drive ($SUBDIR) -> mac/$SUBDIR ---"
-        if [ ! -d "$PHOTO_MOUNT/$SUBDIR" ]; then
-            echo "ERROR: '$PHOTO_MOUNT/$SUBDIR' not found -- skipping." >&2
+        MATCHES=()
+        for drive in "${PHOTO_DRIVES[@]}"; do
+            IFS=: read -r name mount _ _ <<< "$drive"
+            [ -d "$mount/$SUBDIR" ] && MATCHES+=("$drive")
+        done
+        if [ ${#MATCHES[@]} -eq 0 ]; then
+            echo "ERROR: '$SUBDIR' not found on any attached drive -- skipping." >&2
             FAILED+=("$SUBDIR")
-        elif ! check_not_suspiciously_empty "$PHOTO_MOUNT/$SUBDIR" "$PHOTO_MOUNT/$SUBDIR" 1; then
+            echo ""
+            continue
+        elif [ ${#MATCHES[@]} -gt 1 ]; then
+            echo "ERROR: '$SUBDIR' exists on more than one drive -- ambiguous, skipping." >&2
+            FAILED+=("$SUBDIR")
+            echo ""
+            continue
+        fi
+        IFS=: read -r name mount remote_dir backup_dir <<< "${MATCHES[0]}"
+        echo "--- Scoped push: $name drive ($SUBDIR) -> ${remote_dir}${SUBDIR} ---"
+        if ! check_not_suspiciously_empty "$mount/$SUBDIR" "$mount/$SUBDIR" 1; then
             FAILED+=("$SUBDIR")
         else
-            LOG="$LOG_DIR/mac-$TS-$SAFE_NAME.log"
-            "$RSYNC_BIN" "${MAC_OPTS[@]}" "$PHOTO_MOUNT/$SUBDIR/" "${REMOTE_HOST}:${REMOTE_MAC_DIR}${SUBDIR}" 2>&1 | tee "$LOG"
-            MAC_RC=$?
+            drive_opts "$backup_dir"
+            LOG="$LOG_DIR/$(basename "$remote_dir")-$TS-$SAFE_NAME.log"
+            "$RSYNC_BIN" "${DRIVE_OPTS[@]}" "$mount/$SUBDIR/" "${REMOTE_HOST}:${remote_dir}${SUBDIR}" 2>&1 | tee "$LOG"
+            RC=$?
             warn_iconv_failures "$LOG"
-            if [ "$MAC_RC" -ne 0 ]; then
-                echo "!!! mac/$SUBDIR push exited with status $MAC_RC -- see $LOG" >&2
+            if [ "$RC" -ne 0 ]; then
+                echo "!!! ${remote_dir}$SUBDIR push exited with status $RC -- see $LOG" >&2
                 FAILED+=("$SUBDIR")
             fi
         fi
@@ -195,21 +259,27 @@ if [ ${#SUBDIRS[@]} -gt 0 ]; then
     exit 0
 fi
 
-echo "--- [1/2] Pushing external drive -> mac/ ---"
-if [ -d "$PHOTO_MOUNT" ]; then
-    if check_not_suspiciously_empty "$PHOTO_MOUNT" "$PHOTO_MOUNT"; then
-        LOG="$LOG_DIR/mac-$TS.log"
-        "$RSYNC_BIN" "${MAC_OPTS[@]}" "$PHOTO_MOUNT/" "${REMOTE_HOST}:${REMOTE_MAC_DIR}" 2>&1 | tee "$LOG"
-        MAC_RC=$?
+STEPS=$(( ${#PHOTO_DRIVES[@]} + 1 ))
+STEP=0
+for drive in "${PHOTO_DRIVES[@]}"; do
+    IFS=: read -r name mount remote_dir backup_dir <<< "$drive"
+    STEP=$((STEP + 1))
+    echo "--- [$STEP/$STEPS] Pushing $name drive -> $(basename "$remote_dir")/ ---"
+    if [ ! -d "$mount" ]; then
+        echo "INFO: $name drive ($mount) not attached -- skipping."
+    elif check_not_suspiciously_empty "$mount" "$mount" \
+         && check_no_cross_drive_moves "$mount" "$remote_dir"; then
+        drive_opts "$backup_dir"
+        LOG="$LOG_DIR/$(basename "$remote_dir")-$TS.log"
+        "$RSYNC_BIN" "${DRIVE_OPTS[@]}" "$mount/" "${REMOTE_HOST}:${remote_dir}" 2>&1 | tee "$LOG"
+        RC=$?
         warn_iconv_failures "$LOG"
-        [ "$MAC_RC" -ne 0 ] && echo "!!! mac/ push exited with status $MAC_RC -- see $LOG" >&2
+        [ "$RC" -ne 0 ] && echo "!!! $(basename "$remote_dir")/ push exited with status $RC -- see $LOG" >&2
     fi
-else
-    echo "INFO: external drive ($PHOTO_MOUNT) not attached -- skipping."
-fi
+    echo ""
+done
 
-echo ""
-echo "--- [2/2] Pushing Lightroom catalog -> catalog/ ---"
+echo "--- [$STEPS/$STEPS] Pushing Lightroom catalog -> catalog/ ---"
 if [ -d "$CATALOG_SRC" ]; then
     if check_not_suspiciously_empty "$CATALOG_SRC" "$CATALOG_SRC"; then
         LOG="$LOG_DIR/catalog-$TS.log"

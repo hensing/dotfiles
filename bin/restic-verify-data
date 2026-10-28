@@ -7,7 +7,8 @@
 # part -- ~2h per pass over the pcloud link, less from an EU host -- so it is NOT
 # run by a normal `backup_photos`; call it explicitly (`backup_photos
 # --verify-data`) or, better, from cron on a server. It only ever reads the
-# pcloud repo: the source drive (/Volumes/Photos) does not need to be attached.
+# pcloud repo: the source drives (/Volumes/Photos, /Volumes/Jobs) don't need to be
+# attached. One run covers the whole repo, i.e. both drives' snapshots.
 #
 # Transport: restic's native sftp backend (no rclone), via a `pcloud-sftp` Host
 # alias in ~/.ssh/config -> esftp.pcloud.com. See the Server / cron notes below.

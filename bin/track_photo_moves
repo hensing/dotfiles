@@ -12,13 +12,18 @@ fuzzy name/size guessing needed, unlike rsync's --fuzzy). Replaying those as
 of a full re-transfer over the network.
 
 Usage:
-  track_photo_moves snapshot [path]     # record current (inode, path, size) state
-  track_photo_moves diff-apply [path]   # diff against the saved snapshot, print
-                                         # detected moves, confirm, replay on the
-                                         # NAS's mac/ mirror, then save the new
-                                         # state as the baseline for next time
+  track_photo_moves snapshot [drive]     # record current (inode, path, size) state
+  track_photo_moves diff-apply [drive]   # diff against the saved snapshot, print
+                                          # detected moves, confirm, replay on the
+                                          # drive's NAS mirror, then save the new
+                                          # state as the baseline for next time
 
-path defaults to /Volumes/Photos.
+drive is a mount point (/Volumes/Photos -> mac/, /Volumes/Jobs -> jobs/, the
+same mirrors push_photos_to_nas maintains); without it, every attached drive is
+handled in turn. Inode numbers are only unique within one volume, so each drive
+has its own state file -- and a move *between* the drives is a copy + delete,
+not a rename, so it isn't detected here (push_photos_to_nas refuses to push
+over a top-level folder moved that way and prints the NAS mv to run instead).
 """
 import argparse
 import shlex
@@ -27,10 +32,23 @@ import sys
 import unicodedata
 from pathlib import Path
 
-DEFAULT_PATH = "/Volumes/Photos"
-STATE_FILE = Path.home() / "Library" / "Caches" / "photo-mv-tracker.tsv"
+# mount point -> its mirror on the NAS (see PHOTO_DRIVES in push_photos_to_nas)
+DRIVES = {
+    "/Volumes/Photos": "/mnt/storage/photos/mac",
+    "/Volumes/Jobs": "/mnt/storage/photos/jobs",
+}
+STATE_DIR = Path.home() / "Library" / "Caches"
+# Pre-split (single drive) state file; it was the Photos drive's.
+LEGACY_STATE_FILE = STATE_DIR / "photo-mv-tracker.tsv"
 REMOTE = "truenas"
-REMOTE_MAC_DIR = "/mnt/storage/photos/mac"
+
+
+def state_file(path):
+    name = Path(path).name
+    f = STATE_DIR / f"photo-mv-tracker-{name}.tsv"
+    if name == "Photos" and not f.exists() and LEGACY_STATE_FILE.exists():
+        LEGACY_STATE_FILE.rename(f)
+    return f
 
 
 def nfc(s):
@@ -58,19 +76,19 @@ def local_listing(path):
     return result
 
 
-def save_snapshot(listing):
-    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
+def save_snapshot(listing, state):
+    state.parent.mkdir(parents=True, exist_ok=True)
+    with open(state, "w", encoding="utf-8") as f:
         for inode, (rel, size) in listing.items():
             f.write(f"{inode}\t{size}\t{rel}\n")
 
 
-def load_snapshot():
-    if not STATE_FILE.exists():
-        print(f"No snapshot found at {STATE_FILE}. Run 'snapshot' first, before you start sorting.", file=sys.stderr)
+def load_snapshot(state):
+    if not state.exists():
+        print(f"No snapshot found at {state}. Run 'snapshot' first, before you start sorting.", file=sys.stderr)
         sys.exit(1)
     result = {}
-    with open(STATE_FILE, encoding="utf-8") as f:
+    with open(state, encoding="utf-8") as f:
         for line in f:
             line = line.rstrip("\n")
             if not line:
@@ -81,13 +99,16 @@ def load_snapshot():
 
 
 def cmd_snapshot(path):
+    state = state_file(path)
     listing = local_listing(path)
-    save_snapshot(listing)
-    print(f"Snapshot saved: {len(listing)} files under {path} -> {STATE_FILE}")
+    save_snapshot(listing, state)
+    print(f"Snapshot saved: {len(listing)} files under {path} -> {state}")
 
 
 def cmd_diff_apply(path):
-    old = load_snapshot()
+    state = state_file(path)
+    remote_dir = DRIVES[path]
+    old = load_snapshot(state)
     new = local_listing(path)
 
     moves = []
@@ -123,15 +144,15 @@ def cmd_diff_apply(path):
 
     if not moves:
         print("Nothing to replay on the NAS.")
-        save_snapshot(new)
-        print(f"Snapshot updated -> {STATE_FILE}")
+        save_snapshot(new, state)
+        print(f"Snapshot updated -> {state}")
         return
 
     print("--- detected moves ---")
     for old_rel, new_rel, size in moves:
         print(f"  '{old_rel}' -> '{new_rel}'  ({size} bytes)")
 
-    print(f"\nAbout to replay these {len(moves)} moves on {REMOTE}:{REMOTE_MAC_DIR}/ (mv, cheap renames).")
+    print(f"\nAbout to replay these {len(moves)} moves on {REMOTE}:{remote_dir}/ (mv, cheap renames).")
     print("Moves where the old path isn't there yet (nothing pushed there) or the new path")
     print("already exists (avoid clobbering) are skipped -- the regular push handles those.")
     if input("Type 'yes' to apply: ").strip().lower() != "yes":
@@ -146,8 +167,8 @@ def cmd_diff_apply(path):
     # move.
     script_lines = ["FAILCOUNT=0"]
     for old_rel, new_rel, _ in moves:
-        src = f"{REMOTE_MAC_DIR}/{old_rel}"
-        dst = f"{REMOTE_MAC_DIR}/{new_rel}"
+        src = f"{remote_dir}/{old_rel}"
+        dst = f"{remote_dir}/{new_rel}"
         dst_parent = "/".join(dst.split("/")[:-1])
         script_lines.append(
             f"if [ -e {shlex.quote(dst)} ]; then echo 'SKIP (already at destination): {new_rel}'; "
@@ -166,20 +187,37 @@ def cmd_diff_apply(path):
         print("Snapshot NOT updated, so the failed move(s) will show up again on the next diff-apply.", file=sys.stderr)
         return
 
-    save_snapshot(new)
-    print(f"\nSnapshot updated -> {STATE_FILE}")
+    save_snapshot(new, state)
+    print(f"\nSnapshot updated -> {state}")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=["snapshot", "diff-apply"])
-    ap.add_argument("path", nargs="?", default=DEFAULT_PATH)
+    ap.add_argument("drive", nargs="?", choices=sorted(DRIVES),
+                    help="default: every attached drive")
     args = ap.parse_args()
 
-    if args.command == "snapshot":
-        cmd_snapshot(args.path)
+    if args.drive:
+        if not Path(args.drive).is_dir():
+            print(f"{args.drive} is not attached.", file=sys.stderr)
+            sys.exit(1)
+        drives = [args.drive]
     else:
-        cmd_diff_apply(args.path)
+        drives = [d for d in DRIVES if Path(d).is_dir()]
+        if not drives:
+            print("No photo drive attached.", file=sys.stderr)
+            sys.exit(1)
+
+    for i, drive in enumerate(drives):
+        if len(drives) > 1:
+            if i:
+                print()
+            print(f"=== {drive} ===")
+        if args.command == "snapshot":
+            cmd_snapshot(drive)
+        else:
+            cmd_diff_apply(drive)
 
 
 if __name__ == "__main__":

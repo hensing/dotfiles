@@ -4,7 +4,8 @@
 # Borg (see ansible repo: roles/borgmatic/templates/borg-metrics-push.sh.j2).
 #
 # Usage:
-#   restic-metrics-push <config-token> <success|error> <repo>   per-repo push
+#   restic-metrics-push <config-token> <success|error|damaged> <repo> [<path>]
+#                                                               per-repo push
 #   restic-metrics-push pcloud                                  pCloud account usage only
 #
 # Repo passwords never touch this script — restic resolves
@@ -12,6 +13,13 @@
 # restic's own JSON output afterward. The `restic stats`/`snapshots` calls go to
 # the sftp repo, so ssh needs the askpass wiring; backup_photos exports it, and
 # the fallbacks below cover a standalone run.
+#
+# <path>: for a repo holding several sources as separate snapshots (the photos
+# repo: one per drive, see backup_photos), limits the snapshot-derived metrics
+# to that source's snapshots (`restic snapshots --path`). Without it, "newest
+# snapshot" would be whichever drive was backed up last. The repo-size metric
+# (restic_backup_repo_occupied_bytes) is repo-wide, so it's only pushed by a
+# call without <path> -- otherwise each drive would report the whole repo.
 
 set -uo pipefail
 
@@ -84,6 +92,9 @@ fi
 CONFIG="$1"
 EVENT="$2"
 REPO="$3"
+SNAP_PATH="${4:-}"
+SNAP_FILTER=()
+[ -n "$SNAP_PATH" ] && SNAP_FILTER=(--path "$SNAP_PATH")
 STATE_FILE="$STATE_DIR/${CONFIG}.last-snapshot-id"
 
 # "damaged" = repo integrity check found truncated/damaged pack files (pcloud
@@ -110,7 +121,8 @@ trap 'rm -f "$PAYLOAD" "$SNAP_JSON_FILE" "$STATS_JSON_FILE"' EXIT
 # shell arg) and swallow the python side's own stderr too, so a malformed
 # response is skipped quietly like every other best-effort step here, rather
 # than dumping a raw traceback to the terminal.
-if restic -r "$REPO" stats --mode raw-data --json --quiet > "$STATS_JSON_FILE" 2>/dev/null; then
+if [ -z "$SNAP_PATH" ] \
+   && restic -r "$REPO" stats --mode raw-data --json --quiet > "$STATS_JSON_FILE" 2>/dev/null; then
   OCCUPIED=$(python3 -c "
 import json, sys
 with open(sys.argv[1]) as f:
@@ -123,7 +135,7 @@ fi
 
 # Full list, not --latest 1: retention (forget --keep-last 3 --keep-within-...,
 # run right before this) already keeps it small, and we need count/oldest too.
-if restic -r "$REPO" snapshots --json > "$SNAP_JSON_FILE" 2>/dev/null; then
+if restic -r "$REPO" snapshots ${SNAP_FILTER[@]+"${SNAP_FILTER[@]}"} --json > "$SNAP_JSON_FILE" 2>/dev/null; then
   python3 - "$CONFIG" "$INSTANCE" "$STATE_FILE" "$NOW_MS" "$SNAP_JSON_FILE" <<'PYEOF' >> "$PAYLOAD"
 import json
 import re

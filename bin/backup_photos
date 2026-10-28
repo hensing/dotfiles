@@ -163,13 +163,17 @@ restic_backup_retry() {
     return "$rc"
 }
 
-# check_and_heal <config> <repo> <src> <check_log> [heal-backup-opts...]
+# check_and_heal <config> <repo> <check_log> <src>...
 #
 # Runs `restic check` and tees it to <check_log>. If the check reports damaged
 # pack files (a truncated pack from a dropped transfer on the spotty link),
-# attempts a *lossless* in-place heal while the source is still attached: repair
-# index (drops the broken packs from the index) followed by a re-`backup`
-# (re-uploads the now-missing blobs from <src>), then re-checks. Never runs
+# attempts a *lossless* in-place heal while the sources are still attached:
+# repair index (drops the broken packs from the index) followed by a re-`backup`
+# of each <src> (re-uploads the now-missing blobs), then re-checks. A repo can
+# hold several sources (the photos repo: one per drive), and a broken pack may
+# carry blobs of any of them, so every attached source is re-backed up -- each
+# as its own snapshot, keeping the per-path snapshot groups intact. Extra backup
+# options for the heal come from the global HEAL_OPTS array. Never runs
 # `repair snapshots --forget` or `prune` -- those lose data and are left for
 # manual review.
 #
@@ -177,10 +181,10 @@ restic_backup_retry() {
 # cleared it). Returns the final check's exit code (non-zero if anything is
 # still wrong).
 check_and_heal() {
-    local cfg="$1" repo="$2" src="$3" check_log="$4"
-    shift 4
-    local heal_opts=("$@")
-    local rc
+    local cfg="$1" repo="$2" check_log="$3"
+    shift 3
+    local srcs=("$@")
+    local rc src
 
     # A backup that died on a dropped connection leaves its lock behind (it
     # couldn't reach pcloud to remove it), and check's exclusive lock would
@@ -196,13 +200,15 @@ check_and_heal() {
     restic -r "$repo" unlock 2>&1 | tee "$LOG_DIR/${cfg}-autorepair-unlock-$TS.log"
     restic -r "$repo" repair index "${RETRY_LOCK[@]}" --verbose 2>&1 | tee "$LOG_DIR/${cfg}-autorepair-index-$TS.log"
 
-    if [ -e "$src" ]; then
-        restic_backup_retry "$LOG_DIR/${cfg}-autorepair-heal-$TS.log" "$cfg" \
-            "$repo" "$src" --verbose \
-            --exclude-file="$EXCLUDE_FILE" "${heal_opts[@]}"
-    else
-        echo "!!! ${cfg}: source '$src' unavailable -- cannot heal, manual repair needed"
-    fi
+    for src in "${srcs[@]}"; do
+        if [ -e "$src" ]; then
+            restic_backup_retry "$LOG_DIR/${cfg}-autorepair-heal-$(basename "$src")-$TS.log" "$cfg" \
+                "$repo" "$src" --verbose \
+                --exclude-file="$EXCLUDE_FILE" "${HEAL_OPTS[@]}"
+        else
+            echo "!!! ${cfg}: source '$src' unavailable -- cannot heal its blobs, manual repair may be needed"
+        fi
+    done
 
     local recheck_log="$LOG_DIR/${cfg}-autorepair-check-$TS.log"
     restic -r "$repo" check "${RETRY_LOCK[@]}" --verbose 2>&1 | tee "$recheck_log"
@@ -240,8 +246,9 @@ if [ -d "$HOME/Pictures/Lightroom" ]; then
     grep -qE '^(error|Fatal):' "$CAT_LOG" && CAT_DEGRADED=1
 
     REPO_DAMAGED=0
-    check_and_heal catalog "$REPO_CAT" "$HOME/Pictures/Lightroom" \
-        "$LOG_DIR/catalog-check-$TS.log" --compression max
+    HEAL_OPTS=(--compression max)
+    check_and_heal catalog "$REPO_CAT" "$LOG_DIR/catalog-check-$TS.log" \
+        "$HOME/Pictures/Lightroom"
     CAT_CHECK_RC=$?
     CAT_DAMAGED=$REPO_DAMAGED
 
@@ -284,24 +291,65 @@ fi
 echo ""
 
 # --- 2. BACK UP PHOTOS ---
-echo "--- [2/2] Backing up Sony RAWs ---"
-PHOTO_MOUNT="/Volumes/Photos"
+# The library is split over two drives (2026-10): "Photos" holds the bulk,
+# "Jobs" only the client work (Auftragsarbeiten). Both go into the one RAW repo
+# as separate snapshots, one per drive:
+#  - one repo: content moved between the drives dedups against what's already
+#    stored, so the split (and any later move) costs a local re-read, not a
+#    re-upload over the USA->EU link;
+#  - one snapshot per drive: restic picks the parent snapshot (and forget
+#    applies retention) per host+paths group, so each drive keeps its own
+#    history and change detection, and either drive can be backed up whenever
+#    it happens to be attached.
+# Jobs first: on the first run after the split it makes sure Auftragsarbeiten is
+# in a new snapshot before the Photos snapshot without it is taken.
+# Format: <metrics config label>:<mount point>.
+PHOTO_DRIVES=("jobs:/Volumes/Jobs" "photos:/Volumes/Photos")
 
-if [ -d "$PHOTO_MOUNT" ]; then
-    echo "Drive detected. Starting RAW backup..."
-    RAW_LOG="$LOG_DIR/photos-backup-$TS.log"
-    restic -r "$REPO_RAW" unlock 2>/dev/null
+# Retention for the RAW repo. --keep-tag pre-split: the snapshots taken before
+# the split (one drive, /Volumes/Photos incl. Auftragsarbeiten) are kept for
+# good -- they're the history of the Auftragsarbeiten from before they moved.
+# They cost next to nothing, the content dedups against the current snapshots.
+RAW_FORGET_OPTS=(--keep-last 3 --keep-within-hourly 12h --keep-within-daily 10d
+                 --keep-within-weekly 31d --keep-within-monthly 12m --keep-within-yearly 5y
+                 --keep-tag pre-split)
+
+echo "--- [2/2] Backing up Sony RAWs ---"
+RAW_LABELS=()
+RAW_MOUNTS=()
+RAW_RCS=()
+RAW_DEGRADEDS=()
+restic -r "$REPO_RAW" unlock 2>/dev/null
+for drive in "${PHOTO_DRIVES[@]}"; do
+    label="${drive%%:*}"
+    mount="${drive#*:}"
+    if [ ! -d "$mount" ]; then
+        echo "INFO: ${label} drive ($mount) not attached -- skipping it today."
+        # Deliberately no push here: drive-not-mounted is not a backup failure,
+        # and the Grafana staleness panel already reflects an overdue backup of
+        # this drive correctly without a false-positive error push.
+        continue
+    fi
+    echo ">>> ${label}: drive detected ($mount). Starting RAW backup..."
+    log="$LOG_DIR/${label}-backup-$TS.log"
     # Default 16 MiB packs. No --compression max: ARW files are already compressed.
-    restic_backup_retry "$RAW_LOG" photos "$REPO_RAW" "$PHOTO_MOUNT" \
+    restic_backup_retry "$log" "$label" "$REPO_RAW" "$mount" \
         --verbose \
         --exclude-file="$EXCLUDE_FILE"
-    RAW_RC=$?
+    rc=$?
+    degraded=0
+    grep -qE '^(error|Fatal):' "$log" && degraded=1
+    RAW_LABELS+=("$label")
+    RAW_MOUNTS+=("$mount")
+    RAW_RCS+=("$rc")
+    RAW_DEGRADEDS+=("$degraded")
+done
 
-    RAW_DEGRADED=0
-    grep -qE '^(error|Fatal):' "$RAW_LOG" && RAW_DEGRADED=1
-
+if [ ${#RAW_LABELS[@]} -gt 0 ]; then
+    # One check per repo, not per drive: it covers both drives' packs.
     REPO_DAMAGED=0
-    check_and_heal photos "$REPO_RAW" "$PHOTO_MOUNT" "$LOG_DIR/photos-check-$TS.log"
+    HEAL_OPTS=()
+    check_and_heal photos "$REPO_RAW" "$LOG_DIR/photos-check-$TS.log" "${RAW_MOUNTS[@]}"
     RAW_CHECK_RC=$?
     RAW_DAMAGED=$REPO_DAMAGED
 
@@ -316,28 +364,34 @@ if [ -d "$PHOTO_MOUNT" ]; then
         fi
     fi
 
-    # See the catalog block: forget needs both a clean backup and a clean check.
-    if [ "$RAW_RC" -eq 0 ] && [ "$RAW_CHECK_RC" -eq 0 ]; then
-        restic -r "$REPO_RAW" \
-            forget "${RETRY_LOCK[@]}" --keep-last 3 --keep-within-hourly 12h --keep-within-daily 10d --keep-within-weekly 31d --keep-within-monthly 12m --keep-within-yearly 5y \
-            --verbose \
-            2>&1 | tee "$LOG_DIR/photos-forget-$TS.log"
-    fi
+    i=0
+    while [ "$i" -lt ${#RAW_LABELS[@]} ]; do
+        label="${RAW_LABELS[$i]}" mount="${RAW_MOUNTS[$i]}"
+        rc="${RAW_RCS[$i]}" degraded="${RAW_DEGRADEDS[$i]}"
 
-    RAW_EVENT="success"
-    { [ "$RAW_RC" -ne 0 ] || [ "$RAW_DEGRADED" -eq 1 ]; } && RAW_EVENT="error"
-    "$(dirname "$0")/restic-metrics-push" photos "$RAW_EVENT" "$REPO_RAW"
+        # See the catalog block: forget needs both a clean backup and a clean
+        # check. --path limits it to this drive's snapshot group, so a failed
+        # backup of the other drive doesn't get its snapshots pruned.
+        if [ "$rc" -eq 0 ] && [ "$RAW_CHECK_RC" -eq 0 ]; then
+            restic -r "$REPO_RAW" \
+                forget "${RETRY_LOCK[@]}" --path "$mount" "${RAW_FORGET_OPTS[@]}" \
+                --verbose \
+                2>&1 | tee "$LOG_DIR/${label}-forget-$TS.log"
+        fi
 
+        event="success"
+        { [ "$rc" -ne 0 ] || [ "$degraded" -eq 1 ]; } && event="error"
+        "$(dirname "$0")/restic-metrics-push" "$label" "$event" "$REPO_RAW" "$mount"
+        i=$((i + 1))
+    done
+
+    # Repo-wide (no path filter): the check covers both drives.
     RAW_CHECK_EVENT="success"
     [ "$RAW_CHECK_RC" -ne 0 ] && RAW_CHECK_EVENT="error"
     [ "$RAW_DAMAGED" -eq 1 ] && RAW_CHECK_EVENT="damaged"
     "$(dirname "$0")/restic-metrics-push" photos_check "$RAW_CHECK_EVENT" "$REPO_RAW"
 else
-    echo "INFO: External drive ($PHOTO_MOUNT) not attached."
-    echo "-> Skipping RAW backup today."
-    # Deliberately no push here: drive-not-mounted is not a backup failure,
-    # and the Grafana staleness panel already reflects an overdue "photos"
-    # backup correctly without a false-positive error push.
+    echo "-> No photo drive attached. Skipping RAW backup today."
 fi
 
 "$(dirname "$0")/restic-metrics-push" pcloud
