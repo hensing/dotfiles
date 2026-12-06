@@ -10,9 +10,8 @@
 #
 # Repo passwords never touch this script — restic resolves
 # RESTIC_PASSWORD_COMMAND (keyring_helper) itself, and this script only reads
-# restic's own JSON output afterward. The `restic stats`/`snapshots` calls go to
-# the sftp repo, so ssh needs the askpass wiring; backup_photos exports it, and
-# the fallbacks below cover a standalone run.
+# restic's own JSON output afterward. The repo URL (rclone:pcloud:...) comes
+# from the caller.
 #
 # <path>: for a repo holding several sources as separate snapshots (the photos
 # repo: one per drive, see backup_photos), limits the snapshot-derived metrics
@@ -29,11 +28,6 @@ INSTANCE="${RESTIC_METRICS_INSTANCE:-$(hostname -s 2>/dev/null || hostname)}"
 STATE_DIR="$HOME/.cache/restic-metrics"
 mkdir -p "$STATE_DIR"
 
-# sftp backend auth -- no-op when a parent already exported these.
-export SSH_ASKPASS="${SSH_ASKPASS:-$(CDPATH= cd "$(dirname "$0")" && pwd)/pcloud-sftp-askpass}"
-export SSH_ASKPASS_REQUIRE="${SSH_ASKPASS_REQUIRE:-force}"
-export DISPLAY="${DISPLAY:-:0}"
-
 NOW_S=$(date +%s)
 NOW_MS=$(( NOW_S * 1000 ))
 
@@ -47,9 +41,7 @@ if [ "$1" = "pcloud" ]; then
   # Password login fails since the account has 2FA (1022 "Please provide
   # 'code'"); the token isn't affected and never expires (expiry is the zero
   # time). The API host comes from the remote too (eapi = EU region). The token
-  # reaches curl as a config on stdin (-K -), so it stays off argv/URL. Not the
-  # sftp remote: pcloud's sftp statvfs returns placeholders (100 TiB total,
-  # 10 GiB used), not the account's quota.
+  # reaches curl as a config on stdin (-K -), so it stays off argv/URL.
   USERINFO_FILE=$(mktemp)
   trap 'rm -f "$PAYLOAD" "$SNAP_JSON_FILE" "$USERINFO_FILE"' EXIT
   PCLOUD_HOST=$(rclone config dump 2>/dev/null | python3 -c '

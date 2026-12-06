@@ -16,49 +16,28 @@ fi
 trap 'echo "!!! interrupted -- aborting backup_photos" >&2; exit 130' INT TERM
 
 # --- CONFIGURATION ---
-# restic's rclone backend (`rclone serve restic --stdio`) on top of an rclone
-# *sftp* remote to pcloud's SFTP endpoint -- not rclone's pcloud (HTTP API)
-# backend, whose upload endpoint accepted truncated packs (2026-08-13, -29).
-# restic's own sftp backend can't reconnect after pcloud drops the ssh session,
-# and treats pcloud's "file does not exist" right after a rename as permanent;
-# either one aborts the whole backup. rclone keeps a connection pool, retries
-# each failed operation, and hands anything left to restic as a retryable
-# HTTP 500. Same repos/files as the sftp:pcloud-sftp:... URLs used by
-# restic-verify-data on pouchmaster.
-REPO_BASE="rclone:pcloudsftp:/Backups/Macbook_Photos/backup"
+# restic's rclone backend on top of rclone's pcloud (HTTP API) remote `pcloud:`
+# from rclone.conf (OAuth token, EU host). Switched back from SFTP 2026-11-24:
+# pcloud blocked SFTP access again. That remote is rooted at the folder id of
+# /Backups/Macbook_Photos.
+# Caveat: the API's upload endpoint has persisted truncated packs (2026-08-13,
+# -29), hence the small --pack-size values and check_and_heal() below.
+REPO_BASE="rclone:pcloud:backup"
 REPO_CAT="$REPO_BASE/restic_catalog"
 REPO_RAW="$REPO_BASE/restic_photos"
 
 # Restic repo password.
 export RESTIC_PASSWORD_COMMAND="keyring_helper restic_photos"
 
-# SSH auth for the sftp backend. pcloud's endpoint is password-only and OpenSSH
-# has no ssh_config password directive, so ssh pulls the pCloud account password
-# from `keyring_helper pcloud` via bin/pcloud-sftp-askpass. SSH_ASKPASS_REQUIRE=
-# force (OpenSSH >= 8.4) uses it even with a tty; DISPLAY satisfies older builds.
-# The `pcloud-sftp` Host alias (HostName esftp.pcloud.com, User the account
-# e-mail) must exist in ~/.ssh/config with its key in ~/.ssh/known_hosts.
-export SSH_ASKPASS="$(CDPATH= cd "$(dirname "$0")" && pwd)/pcloud-sftp-askpass"
-export SSH_ASKPASS_REQUIRE=force
-export DISPLAY="${DISPLAY:-:0}"
-
-# The `pcloudsftp` rclone remote, defined here instead of in rclone.conf so it's
-# versioned with this script. `ssh = ssh ... pcloud-sftp` makes rclone run
-# OpenSSH per connection, reusing the Host alias + askpass above (no password
-# stored for rclone). ServerAlive*: a connection that died silently (sleep/wake,
-# a NAT timeout) otherwise stays ESTABLISHED with its request never answered,
-# and once every pooled connection is stuck like that the backup hangs forever
-# at 0 B/s (2026-09-27). With keepalives ssh exits within ~60s, rclone sees
-# "connection lost", and reconnects. pcloud's SFTP has no shell, so no remote hashing; set_modtime
-# off skips the post-upload setstat -- another call that can hit pcloud's
-# visibility lag.
-export RCLONE_CONFIG_PCLOUDSFTP_TYPE=sftp
-export RCLONE_CONFIG_PCLOUDSFTP_SSH="ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=4 pcloud-sftp"
-export RCLONE_CONFIG_PCLOUDSFTP_SET_MODTIME=false
-export RCLONE_CONFIG_PCLOUDSFTP_SHELL_TYPE=none
-export RCLONE_CONFIG_PCLOUDSFTP_MD5SUM_COMMAND=none
-export RCLONE_CONFIG_PCLOUDSFTP_SHA1SUM_COMMAND=none
-export RCLONE_CONFIG_PCLOUDSFTP_KNOWN_HOSTS_FILE="$HOME/.ssh/known_hosts"
+# rclone tuning for the spotty USA->EU path. Fail fast and let restic re-drive
+# the pack on a fresh connection rather than grind through many slow rclone
+# retries (observed 2026-08-30).
+export RCLONE_PCLOUD_HOSTNAME="eapi.pcloud.com"
+export RCLONE_BUFFER_SIZE="16M"
+export RCLONE_LOW_LEVEL_RETRIES=10
+export RCLONE_TIMEOUT=120s
+export RCLONE_CONTIMEOUT=30s
+export RCLONE_EXPECT_CONTINUE_TIMEOUT=10s
 
 # --- ARGS ---
 # --verify-data / -V: also run the slow deep pack-*content* check
@@ -98,10 +77,9 @@ fi
 metrics_preflight "backup" || exit 1
 
 # Transport note: this still runs from the laptop over the congested USA->EU
-# link. How rclone's sftp backend handles a transfer cut off mid-write on pcloud
-# is unproven, so check_and_heal() below stays as the safety net against a
-# short pack, and restic_backup_retry() as the fallback if a transient error
-# still aborts a backup.
+# link, where pcloud's API upload endpoint drops connections mid-PUT and can keep
+# the truncated object. check_and_heal() is the safety net against a short pack,
+# restic_backup_retry() the fallback if a transient error aborts a backup.
 
 EXCLUDE_FILE="$(dirname "$0")/restic-excludes.txt"
 
@@ -118,19 +96,12 @@ TS="$(date +%Y%m%d-%H%M%S)"
 # restic_backup_retry <log> <label> <repo> <backup args...>
 #
 # Runs `restic -r <repo> backup <args>`, appending to <log>. Retries (up to
-# RESTIC_BACKUP_ATTEMPTS, default 5) only when pCloud's sftp aborted the backup
-# after it was already running. A config/auth failure is not retried.
-#  - Visibility lag: restic's sftp Save() writes a temp pack, renames it into
-#    place, then chmods it read-only. pcloud sometimes hasn't made the file
-#    visible yet for the next step, so the rename (2026-09-27) or the chmod
-#    (2026-09-25, -26) fails with "file does not exist". restic counts
-#    not-exist as permanent and aborts the whole backup.
-#  - Dropped connection: pcloud closes the ssh session ("closed by remote host",
-#    2026-09-25, -27). restic's sftp backend can't reconnect, so every
-#    later call fails with "ssh command exited". Before this retry the helper
-#    waits RESTIC_RETRY_PAUSE seconds (default 30).
-# The repo is fine either way. Packs from the aborted run (or their
-# -restic-temp- files) just aren't indexed, and `restic check` reports them as
+# RESTIC_BACKUP_ATTEMPTS, default 5) only when the backup was aborted after it was
+# already running ("unable to save snapshot": dropped connection, API error,
+# pcloud's visibility lag). A config/auth failure, or a repo that can't be
+# opened, is not retried. Waits RESTIC_RETRY_PAUSE seconds (default 30) first.
+# The repo is fine either way. Packs from the aborted run
+# just aren't indexed, and `restic check` reports them as
 # "not referenced in any index". A manual `restic prune` clears those. A retry
 # rescans quickly because of the parent snapshot, and keeps progress: restic
 # writes an index during the backup every 10 min, so only the data from the
@@ -149,10 +120,8 @@ restic_backup_retry() {
         rc=$?
         [ "$rc" -eq 0 ] || [ "$n" -ge "$max" ] && break
         n=$((n + 1))
-        if grep -qE '^Fatal: unable to save snapshot: .*: file does not exist' "$attempt_log"; then
-            echo "!!! ${label}: pCloud not-exist race (attempt ${n}/${max}) -- retrying" | tee -a "$log"
-        elif grep -qE '^Fatal: unable to save snapshot: .*ssh command exited' "$attempt_log"; then
-            echo "!!! ${label}: pCloud dropped the connection (attempt ${n}/${max}) -- retrying in ${RESTIC_RETRY_PAUSE:-30}s" | tee -a "$log"
+        if grep -qE '^Fatal: unable to save snapshot:' "$attempt_log"; then
+            echo "!!! ${label}: backup aborted by the pCloud backend (attempt ${n}/${max}) -- retrying in ${RESTIC_RETRY_PAUSE:-30}s" | tee -a "$log"
             sleep "${RESTIC_RETRY_PAUSE:-30}"
         else
             break
@@ -228,7 +197,7 @@ if [ -d "$HOME/Pictures/Lightroom" ]; then
     CAT_LOG="$LOG_DIR/catalog-backup-$TS.log"
     restic -r "$REPO_CAT" unlock 2>/dev/null
     # -o rclone.connections=8: the catalog is many small files, so extra parallel
-    # ssh channels help (default is 5). RAWs below stay at the default.
+    # requests help (default is 5). RAWs below stay at the default.
     restic_backup_retry "$CAT_LOG" catalog "$REPO_CAT" "$HOME/Pictures/Lightroom" \
         --verbose \
         -o rclone.connections=8 \
@@ -246,7 +215,8 @@ if [ -d "$HOME/Pictures/Lightroom" ]; then
     grep -qE '^(error|Fatal):' "$CAT_LOG" && CAT_DEGRADED=1
 
     REPO_DAMAGED=0
-    HEAL_OPTS=(--compression max)
+    # --pack-size 4 for heals: small PUTs are likelier to survive a bad window.
+    HEAL_OPTS=(--compression max --pack-size 4)
     check_and_heal catalog "$REPO_CAT" "$LOG_DIR/catalog-check-$TS.log" \
         "$HOME/Pictures/Lightroom"
     CAT_CHECK_RC=$?
@@ -332,9 +302,10 @@ for drive in "${PHOTO_DRIVES[@]}"; do
     fi
     echo ">>> ${label}: drive detected ($mount). Starting RAW backup..."
     log="$LOG_DIR/${label}-backup-$TS.log"
-    # Default 16 MiB packs. No --compression max: ARW files are already compressed.
+    # --pack-size 8 (half the default): shorter PUTs survive a spotty pcloud
+    # window far better; 16 MiB PUTs kept truncating. No --compression max: ARW files are already compressed.
     restic_backup_retry "$log" "$label" "$REPO_RAW" "$mount" \
-        --verbose \
+        --verbose --pack-size 8 \
         --exclude-file="$EXCLUDE_FILE"
     rc=$?
     degraded=0
@@ -348,7 +319,7 @@ done
 if [ ${#RAW_LABELS[@]} -gt 0 ]; then
     # One check per repo, not per drive: it covers both drives' packs.
     REPO_DAMAGED=0
-    HEAL_OPTS=()
+    HEAL_OPTS=(--pack-size 4)
     check_and_heal photos "$REPO_RAW" "$LOG_DIR/photos-check-$TS.log" "${RAW_MOUNTS[@]}"
     RAW_CHECK_RC=$?
     RAW_DAMAGED=$REPO_DAMAGED

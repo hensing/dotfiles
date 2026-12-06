@@ -10,21 +10,19 @@
 # pcloud repo: the source drives (/Volumes/Photos, /Volumes/Jobs) don't need to be
 # attached. One run covers the whole repo, i.e. both drives' snapshots.
 #
-# Transport: restic's native sftp backend (no rclone), via a `pcloud-sftp` Host
-# alias in ~/.ssh/config -> esftp.pcloud.com. See the Server / cron notes below.
+# Transport: restic's rclone backend on top of rclone's pcloud (HTTP API) remote
+# `pcloud:` (OAuth token, EU host), same as backup_photos. See the Server / cron
+# notes below.
 #
 # Usage:
 #   restic-verify-data <config> [<repo>]
 #     config : photos | catalog   (label for logs + metrics)
 #     repo   : optional override of the default repo string for that config
 #
-# Server / cron: export RESTIC_PASSWORD_COMMAND or RESTIC_PASSWORD_FILE; add a
-# `pcloud-sftp` Host alias to ~/.ssh/config (HostName esftp.pcloud.com, User the
-# pCloud account e-mail) and pre-seed its key into ~/.ssh/known_hosts; store the
-# pCloud account password as `keyring_helper pcloud`; keep bin/pcloud-sftp-askpass
-# next to this script (it hands that password to ssh so cron never prompts -- it
-# needs the keyring reachable in cron; if it isn't, fall back to `sshpass -e` with
-# a chmod-600 password file). Optionally set RESTIC_LOG_DIR / RESTIC_VERIFY_STATE_DIR.
+# Server / cron: export RESTIC_PASSWORD_COMMAND or RESTIC_PASSWORD_FILE; install
+# rclone and give it a `pcloud` remote (type pcloud, root_folder_id of
+# /Backups/Macbook_Photos, the account's OAuth token) in ~/.config/rclone/rclone.conf.
+# Optionally set RESTIC_LOG_DIR / RESTIC_VERIFY_STATE_DIR.
 # Metrics go to the gated public endpoint (see restic-common.sh), which needs
 # `keyring_helper vicmetrics` in cron; on the netbird mesh set
 # RESTIC_METRICS_URL=http://100.64.131.43:8428 to skip the gate instead. The
@@ -43,20 +41,14 @@
 #   RESTIC_PASSWORD_FILE=/etc/restic/photos.pw
 #   RESTIC_LOG_DIR=/var/log/restic
 #   17 3 * * 0 ~/.dotfiles/bin/restic-verify-data catalog ; ~/.dotfiles/bin/restic-verify-data photos
-#
-# (No SSH_ASKPASS wiring needed in crontab -- this script exports it itself; it
-# just needs `keyring_helper pcloud` to work in the cron environment.)
 
 set -uo pipefail
 
 CONFIG="${1:-}"
-# The rclone `pcloud:` remote is rooted at a folder ID (Backups/Macbook_Photos),
-# so its `backup/restic_*` paths land at /Backups/Macbook_Photos/backup/restic_*
-# when reached over sftp from the account root -- same files, same account
-# (srv.pcloud@h.dktn.info), just addressed by full path.
+# The rclone `pcloud:` remote is rooted at the folder id of /Backups/Macbook_Photos.
 case "$CONFIG" in
-    photos)  DEFAULT_REPO="sftp:pcloud-sftp:/Backups/Macbook_Photos/backup/restic_photos" ;;
-    catalog) DEFAULT_REPO="sftp:pcloud-sftp:/Backups/Macbook_Photos/backup/restic_catalog" ;;
+    photos)  DEFAULT_REPO="rclone:pcloud:backup/restic_photos" ;;
+    catalog) DEFAULT_REPO="rclone:pcloud:backup/restic_catalog" ;;
     *) echo "usage: $(basename "$0") <photos|catalog> [repo]" >&2; exit 2 ;;
 esac
 REPO="${2:-$DEFAULT_REPO}"
@@ -78,15 +70,9 @@ if [ -z "${RESTIC_PASSWORD_COMMAND:-}" ] && [ -z "${RESTIC_PASSWORD_FILE:-}" ]; 
     export RESTIC_PASSWORD_COMMAND="keyring_helper restic_photos"
 fi
 
-# Native sftp transport to pcloud (no rclone): restic reaches the repo as
-# sftp:pcloud-sftp:/... via the `pcloud-sftp` Host alias in ~/.ssh/config. The
-# endpoint is password-only and OpenSSH has no ssh_config password directive, so
-# ssh pulls the pCloud account password from `keyring_helper pcloud` through this
-# askpass helper. SSH_ASKPASS_REQUIRE=force (OpenSSH >= 8.4) makes it work with a
-# tty too; DISPLAY satisfies older builds. Absolute path -- ssh execs it as-is.
-export SSH_ASKPASS="$(CDPATH= cd "$(dirname "$0")" && pwd)/pcloud-sftp-askpass"
-export SSH_ASKPASS_REQUIRE=force
-export DISPLAY="${DISPLAY:-:0}"
+# EU API host (the account lives in pcloud's EU region); the remote's own
+# `hostname` should say the same, this just guards against a config without it.
+export RCLONE_PCLOUD_HOSTNAME="${RCLONE_PCLOUD_HOSTNAME:-eapi.pcloud.com}"
 
 # --- pre-flight: is the metrics host reachable? ---
 # This is a ~2h job; if VictoriaMetrics is unreachable the verify still runs
@@ -117,12 +103,12 @@ PART=$(( (LAST % 24) + 1 ))
 
 echo ">>> ${CONFIG}: verifying pack contents, slice ${PART}/24  (repo: $REPO)"
 restic -r "$REPO" check --read-data-subset="${PART}/24" \
-    -o sftp.connections=8 --verbose 2>&1 | tee "$LOG"
+    -o rclone.connections=4 --verbose 2>&1 | tee "$LOG"
 RC=${PIPESTATUS[0]}
 
 # Only advance the rotation now that restic has actually run to completion
 # (whatever the result) -- writing this earlier meant a run killed partway
-# through (sleep, dropped SSH, cron timeout) would still consume this
+# through (sleep, dropped connection, cron timeout) would still consume this
 # slice's turn, silently skipping its real verification for a full 24-run
 # cycle.
 echo "$PART" > "$PART_FILE"
