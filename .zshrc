@@ -449,3 +449,5 @@ for _m in condor docker git jupyter tmux python borgmatic netbird; do
     [[ -f ~/.zsh/${_m}.zsh ]] && source ~/.zsh/${_m}.zsh
 done
 unset _m
+
+alias gam="/Users/hensing/bin/gam7/gam"
