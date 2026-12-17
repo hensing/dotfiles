@@ -82,6 +82,20 @@ TS="$(date +%Y%m%d-%H%M%S)"
 # 1:1 mirrors (drives/catalog are authoritative). Never add --delete against
 # archive/.
 #
+# Deletion runs as a SEPARATE second pass (see push_leg), never alongside the
+# transfer. 2026-12-15..17: the Photos drive's USB4 enclosure dropped off the
+# bus mid-run three times (kernel: PCIe bridge "dead child", "unplug on
+# primary lane"). Every opendir after the drop failed ("Too many levels of
+# symbolic links"), and rsync 3.5.1's incremental --delete still treated those
+# unreadable dirs as empty and deleted their NAS contents -- 1000 files per
+# run until --max-delete stopped it (all recovered from archive/mac-removed/).
+# rsync's own "IO error -- skipping file deletion" guard can't help with
+# incremental recursion: the deletes happen before the error is known. So now:
+#   pass 1: transfer only, no --delete at all;
+#   gate:   pass 1 exited 0/24, the source is still mounted, and still not empty;
+#   pass 2: delete only (--existing --ignore-existing) with --delete-after, so
+#           rsync has the full file list, and with it any read error, before it deletes.
+#
 # -e "ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=3": without this,
 # a dropped connection (network blip, sleep/wake) leaves rsync blocked on a
 # read/write that will never complete -- it can hang for hours with no
@@ -115,9 +129,12 @@ TS="$(date +%Y%m%d-%H%M%S)"
 # place (incomplete data landing in archive/mac-removed/ via --backup-dir on
 # the next overwrite): with nothing partial ever kept, there's nothing for
 # --backup-dir to sweep up.
-COMMON_OPTS=(-rlt --iconv=utf-8-mac,utf-8 --delete --max-delete=1000
+COMMON_OPTS=(-rlt --iconv=utf-8-mac,utf-8
              -e "ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=3"
-             --exclude-from="$EXCLUDE_FILE" --progress "${DRY_RUN[@]}" "${CHECKSUM_OPT[@]}")
+             --exclude-from="$EXCLUDE_FILE" --progress "${DRY_RUN[@]}")
+TRANSFER_OPTS=("${COMMON_OPTS[@]}" "${CHECKSUM_OPT[@]}")
+DELETE_OPTS=("${COMMON_OPTS[@]}" --existing --ignore-existing
+             --delete-after --max-delete=1000)
 
 # Drive legs only (mac/, jobs/): --backup-dir moves anything the mirror would
 # otherwise remove or overwrite into archive/<mirror>-removed/ instead --
@@ -130,11 +147,8 @@ COMMON_OPTS=(-rlt --iconv=utf-8-mac,utf-8 --delete --max-delete=1000
 # catalog/ leg intentionally does NOT get this: the Lightroom catalog churns
 # constantly with its own temp/preview files, and archiving every internal
 # change would just be noise -- user's call to keep it a strict mirror.
-# drive_opts <remote backup dir> -- sets DRIVE_OPTS for one drive leg.
-drive_opts() {
-    DRIVE_OPTS=("${COMMON_OPTS[@]}" --backup --backup-dir="$1")
-}
-CATALOG_OPTS=("${COMMON_OPTS[@]}")
+# The backup flags are passed to both passes of a drive leg (see push_leg):
+# pass 2's deletions are exactly what must land in archive/.
 
 # Refuse to run a --delete-enabled push against a source that looks empty or
 # barely populated -- guards against a failed/partial mount silently wiping
@@ -200,6 +214,45 @@ check_not_suspiciously_empty() {
     return 0
 }
 
+# is_mounted <mount point> -- true if it's a real mount, not a leftover empty
+# directory on the boot volume.
+is_mounted() {
+    [ -d "$1" ] && [ "$(stat -f %d "$1")" != "$(stat -f %d "$(dirname "$1")")" ]
+}
+
+# push_leg <src> <dest> <log> <mount point or ""> <min entries> [extra rsync opts...]
+#
+# Transfer pass, then -- only if that pass came through clean and the source
+# is still mounted and populated -- a delete-only pass. See the comment above
+# COMMON_OPTS for why these are never combined. Exit 24 ("some files
+# vanished") is accepted: the catalog churns while Lightroom is open. Anything
+# else (23 = read errors, which a disconnect produces) skips the deletes.
+push_leg() {
+    local src="$1" dest="$2" log="$3" mount="$4" min="$5" rc
+    shift 5
+    "$RSYNC_BIN" "${TRANSFER_OPTS[@]}" "$@" "$src" "$dest" 2>&1 | tee "$log"
+    rc=$?
+    warn_iconv_failures "$log"
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 24 ]; then
+        echo "!!! transfer to $dest exited with status $rc -- delete pass SKIPPED, nothing removed on the NAS. See $log" >&2
+        return "$rc"
+    fi
+    if [ -n "$mount" ] && ! is_mounted "$mount"; then
+        echo "!!! $mount is no longer mounted -- delete pass SKIPPED." >&2
+        return 1
+    fi
+    check_not_suspiciously_empty "$src" "$src" "$min" || return 1
+    echo "--- delete pass: $dest ---" | tee -a "$log"
+    "$RSYNC_BIN" "${DELETE_OPTS[@]}" "$@" "$src" "$dest" 2>&1 | tee -a "$log"
+    rc=$?
+    if grep -q "IO error encountered -- skipping file deletion" "$log"; then
+        echo "!!! read errors during the delete pass -- rsync skipped deletion. See $log" >&2
+        [ "$rc" -ne 0 ] || rc=1
+    fi
+    [ "$rc" -ne 0 ] && echo "!!! delete pass on $dest exited with status $rc -- see $log" >&2
+    return "$rc"
+}
+
 # One or more subdir arguments means the caller is manually resuming an
 # interrupted --checksum pass on just the remaining subtrees (see comment on
 # --checksum above -- rsync's checksum comparison has no resume mechanism of
@@ -236,16 +289,15 @@ if [ ${#SUBDIRS[@]} -gt 0 ]; then
         fi
         IFS=: read -r name mount remote_dir backup_dir <<< "${MATCHES[0]}"
         echo "--- Scoped push: $name drive ($SUBDIR) -> ${remote_dir}${SUBDIR} ---"
-        if ! check_not_suspiciously_empty "$mount/$SUBDIR" "$mount/$SUBDIR" 1; then
+        if ! is_mounted "$mount"; then
+            echo "!!! $mount is not a mounted volume -- skipping." >&2
+            FAILED+=("$SUBDIR")
+        elif ! check_not_suspiciously_empty "$mount/$SUBDIR" "$mount/$SUBDIR" 1; then
             FAILED+=("$SUBDIR")
         else
-            drive_opts "$backup_dir"
             LOG="$LOG_DIR/$(basename "$remote_dir")-$TS-$SAFE_NAME.log"
-            "$RSYNC_BIN" "${DRIVE_OPTS[@]}" "$mount/$SUBDIR/" "${REMOTE_HOST}:${remote_dir}${SUBDIR}" 2>&1 | tee "$LOG"
-            RC=$?
-            warn_iconv_failures "$LOG"
-            if [ "$RC" -ne 0 ]; then
-                echo "!!! ${remote_dir}$SUBDIR push exited with status $RC -- see $LOG" >&2
+            if ! push_leg "$mount/$SUBDIR/" "${REMOTE_HOST}:${remote_dir}${SUBDIR}" "$LOG" "$mount" 1 \
+                    --backup --backup-dir="$backup_dir/$SUBDIR"; then
                 FAILED+=("$SUBDIR")
             fi
         fi
@@ -265,16 +317,14 @@ for drive in "${PHOTO_DRIVES[@]}"; do
     IFS=: read -r name mount remote_dir backup_dir <<< "$drive"
     STEP=$((STEP + 1))
     echo "--- [$STEP/$STEPS] Pushing $name drive -> $(basename "$remote_dir")/ ---"
-    if [ ! -d "$mount" ]; then
+    if ! is_mounted "$mount"; then
         echo "INFO: $name drive ($mount) not attached -- skipping."
     elif check_not_suspiciously_empty "$mount" "$mount" \
          && check_no_cross_drive_moves "$mount" "$remote_dir"; then
-        drive_opts "$backup_dir"
         LOG="$LOG_DIR/$(basename "$remote_dir")-$TS.log"
-        "$RSYNC_BIN" "${DRIVE_OPTS[@]}" "$mount/" "${REMOTE_HOST}:${remote_dir}" 2>&1 | tee "$LOG"
-        RC=$?
-        warn_iconv_failures "$LOG"
-        [ "$RC" -ne 0 ] && echo "!!! $(basename "$remote_dir")/ push exited with status $RC -- see $LOG" >&2
+        push_leg "$mount/" "${REMOTE_HOST}:${remote_dir}" "$LOG" "$mount" "$MIN_ENTRIES" \
+            --backup --backup-dir="$backup_dir" \
+            || echo "!!! $(basename "$remote_dir")/ push failed -- see $LOG" >&2
     fi
     echo ""
 done
@@ -283,10 +333,8 @@ echo "--- [$STEPS/$STEPS] Pushing Lightroom catalog -> catalog/ ---"
 if [ -d "$CATALOG_SRC" ]; then
     if check_not_suspiciously_empty "$CATALOG_SRC" "$CATALOG_SRC"; then
         LOG="$LOG_DIR/catalog-$TS.log"
-        "$RSYNC_BIN" "${CATALOG_OPTS[@]}" "$CATALOG_SRC/" "${REMOTE_HOST}:${REMOTE_CATALOG_DIR}" 2>&1 | tee "$LOG"
-        CAT_RC=$?
-        warn_iconv_failures "$LOG"
-        [ "$CAT_RC" -ne 0 ] && echo "!!! catalog/ push exited with status $CAT_RC -- see $LOG" >&2
+        push_leg "$CATALOG_SRC/" "${REMOTE_HOST}:${REMOTE_CATALOG_DIR}" "$LOG" "" "$MIN_ENTRIES" \
+            || echo "!!! catalog/ push failed -- see $LOG" >&2
     fi
 else
     echo "ERROR: catalog path '$CATALOG_SRC' not found!" >&2
